@@ -12,16 +12,21 @@ import { CUSTOM_PALLET, PALLET_CATALOG } from '../constants';
  *       interni compattati, maiuscolo). Lo stesso cliente ha la stessa tinta su
  *       TUTTI i mezzi della flotta.
  *    2. Formato = sfumatura: dentro un cliente i formati sono ordinati per
- *       superficie e il più piccolo prende la sfumatura più chiara
- *       ("piccolo chiaro, grande scuro").
- *    3. Vicinanza 2D: due clienti sono vicini se almeno due loro colli dello
- *       stesso mezzo si toccano (tolleranza `ADJACENCY_TOLERANCE_CM`), anche
- *       affiancati a sinistra / destra. I vicini ricevono tinte lontane sul
- *       cerchio cromatico (tonalità OKLCH).
- *    4. Un cliente nuovo prende sempre una tinta non ancora usata; si riusa una
- *       tinta solo a famiglie esaurite, e prima di tutto fra clienti non vicini.
+ *       superficie e il più piccolo prende la sfumatura più chiara, con passi
+ *       leggeri e calibrati ("piccolo chiaro, grande scuro").
+ *    3. Vicinanza "a colpo d'occhio": due clienti dello stesso mezzo sono tanto
+ *       più vicini quanto meno distano i loro colli più prossimi — peso 1 se si
+ *       toccano (tolleranza `ADJACENCY_TOLERANCE_CM`), che cala fino a 0 a
+ *       `PROXIMITY_RADIUS_CM`. Più due clienti sono vicini, più le loro tinte
+ *       devono essere lontane sul cerchio cromatico (tonalità OKLCH).
+ *    4. Clienti diversi → famiglie diverse finché la palette basta; oltre, una
+ *       famiglia si riusa solo fra clienti lontani.
  *    5. Colli senza etichetta (nome vuoto o nome di catalogo, es. `PLT EUR`):
  *       grigio riservato `AUTO_COLOR_UNLABELED`, escluso dalla palette.
+ *
+ *  L'assegnazione minimizza un **costo globale** (vedi `assignmentCost`) con
+ *  ricerca locale a partenze casuali multiple; la variante finale si estrae a
+ *  caso fra le soluzioni quasi-ottime, così ogni clic è diverso ma sempre buono.
  * -------------------------------------------------------------------------- */
 
 /** Famiglia cromatica della palette automatica: 3 sfumature dalla più chiara. */
@@ -33,9 +38,11 @@ export interface AutoColorFamily {
 
 /**
  * Palette dedicata alla colorazione automatica (indipendente dalla matrice
- * manuale 7 × 3 di `COLOR_FAMILIES`): 13 famiglie distribuite sul cerchio
+ * manuale 7 × 3 di `COLOR_FAMILIES`): 12 famiglie distribuite sul cerchio
  * cromatico. Il grigio è volutamente escluso: resta il colore dei colli senza
- * etichetta. Ogni tinta garantisce un contrasto ≥ 4,5 : 1 con il testo delle
+ * etichetta. Il viola "purple" è stato escluso perché quasi gemello del
+ * "violet" (13° di tonalità): in pastello i due si confondevano a colpo
+ * d'occhio. Ogni tinta garantisce un contrasto ≥ 4,5 : 1 con il testo delle
  * etichette (`slate-800`).
  *
  * **Passo di sfumatura calibrato.** La base (indice 0) è la Tailwind 200; le
@@ -58,7 +65,6 @@ export const AUTO_COLOR_FAMILIES: readonly AutoColorFamily[] = [
   { id: 'sky', shades: ['#BAE6FD', '#99DBFD', '#75D0FC'] },
   { id: 'blue', shades: ['#BFDBFE', '#A6CEFE', '#8DC1FD'] },
   { id: 'violet', shades: ['#DDD6FE', '#D0C5FE', '#C4B5FD'] },
-  { id: 'purple', shades: ['#E9D5FF', '#E0C3FF', '#D6B0FE'] },
   { id: 'fuchsia', shades: ['#F5D0FE', '#F2BAFD', '#EFA3FC'] },
   { id: 'pink', shades: ['#FBCFE8', '#FABADD', '#F9A4D2'] },
 ];
@@ -70,11 +76,27 @@ export const AUTO_COLOR_UNLABELED = '#E2E8F0';
 export const ADJACENCY_TOLERANCE_CM = 5;
 
 /**
- * Margine di casualità: fra le tinte libere si sceglie a caso fra quelle con
- * distanza dai vicini ≥ `RANDOM_SLACK_RATIO` × la migliore. Così ogni clic dà
- * una variante diversa senza mai sacrificare davvero il contrasto.
+ * Raggio (cm) della vicinanza "a colpo d'occhio": oltre questa distanza fra i
+ * colli più prossimi due clienti non si influenzano più. 3 m ≈ due file e mezza
+ * di bancali: abbastanza per separare clienti "non contigui ma vicini".
  */
-const RANDOM_SLACK_RATIO = 0.75;
+export const PROXIMITY_RADIUS_CM = 300;
+
+/**
+ * Finestra di somiglianza (gradi di tonalità OKLCH): due famiglie distanti meno
+ * di così sono considerate simili, tanto più quanto più sono vicine.
+ */
+export const HUE_SIMILARITY_WINDOW_DEG = 90;
+
+/** Penalità per ogni coppia di clienti con la stessa famiglia (riuso). */
+const REUSE_PENALTY = 10;
+
+/** Partenze casuali della ricerca locale (più partenze = più varianti buone). */
+const SEARCH_RESTARTS = 24;
+
+/** Una soluzione è "quasi-ottima" se il suo costo è ≤ migliore × 1,15 + 0,02. */
+const NEAR_BEST_RATIO = 1.15;
+const NEAR_BEST_SLACK = 0.02;
 
 /* --- Etichette ------------------------------------------------------------- */
 
@@ -152,6 +174,17 @@ const hueDistance = (familyA: number, familyB: number): number => {
   return Math.min(delta, 360 - delta);
 };
 
+/**
+ * Somiglianza fra due famiglie (0–1): 1 per la stessa famiglia, cala col
+ * quadrato fino a 0 a `HUE_SIMILARITY_WINDOW_DEG`. Il quadrato punisce molto
+ * le tinte quasi gemelle e poco quelle già ben separate.
+ */
+const SIMILARITY = AUTO_COLOR_FAMILIES.map((_, a) =>
+  AUTO_COLOR_FAMILIES.map((__, b) =>
+    Math.max(0, 1 - hueDistance(a, b) / HUE_SIMILARITY_WINDOW_DEG) ** 2
+  )
+);
+
 /* --- Gruppi e vicinanza ----------------------------------------------------- */
 
 interface ClientGroup {
@@ -160,52 +193,42 @@ interface ClientGroup {
   formats: string[];
 }
 
-/** Due colli si toccano (o quasi) se entrambi gli scarti assiali sono ≤ tolleranza. */
-const itemsTouch = (a: PlacedItem, b: PlacedItem): boolean => {
+/**
+ * Peso di vicinanza (0–1) fra due colli dello stesso mezzo: distanza euclidea
+ * fra i bordi più prossimi, al netto della tolleranza di contatto. Vale 1 se si
+ * toccano e cala linearmente fino a 0 a `PROXIMITY_RADIUS_CM`.
+ */
+const proximityWeight = (a: PlacedItem, b: PlacedItem): number => {
   const gapX = Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width), 0);
   const gapY = Math.max(a.y - (b.y + b.length), b.y - (a.y + a.length), 0);
-  return gapX <= ADJACENCY_TOLERANCE_CM && gapY <= ADJACENCY_TOLERANCE_CM;
+  const gap = Math.max(0, Math.hypot(gapX, gapY) - ADJACENCY_TOLERANCE_CM);
+  return Math.max(0, 1 - gap / PROXIMITY_RADIUS_CM);
 };
 
 /**
  * Clienti della flotta nell'ordine di carico (mezzo per mezzo, poi Cabina →
- * Porte, sinistra → destra) e grafo di vicinanza fra clienti.
+ * Porte, sinistra → destra) e matrice simmetrica dei pesi di vicinanza fra
+ * clienti (massimo fra le coppie di colli; solo dentro lo stesso mezzo).
  */
 const buildClientGraph = (bays: DeckBay[]) => {
   const groups: ClientGroup[] = [];
   const groupIndex = new Map<string, number>();
   const formatAreas = new Map<string, Map<string, number>>();
-  const neighbors = new Map<number, Set<number>>();
 
   for (const bay of bays) {
-    const labeled = bay.items
-      .filter(isLabeledItem)
-      .sort((a, b) => a.y - b.y || a.x - b.x);
-
+    const labeled = bay.items.filter(isLabeledItem).sort((a, b) => a.y - b.y || a.x - b.x);
     for (const item of labeled) {
       const key = normalizeClientKey(item.name);
       if (!groupIndex.has(key)) {
         groupIndex.set(key, groups.length);
         groups.push({ key, formats: [] });
         formatAreas.set(key, new Map());
-        neighbors.set(groupIndex.get(key)!, new Set());
       }
       // Superficie rappresentativa del formato: la minima fra i suoi colli
       // (lo Sfuso, per esempio, ha lunghezze diverse sotto lo stesso codice).
       const areas = formatAreas.get(key)!;
       const fKey = formatKey(item);
-      const area = item.width * item.length;
-      areas.set(fKey, Math.min(areas.get(fKey) ?? Infinity, area));
-    }
-
-    for (let i = 0; i < labeled.length; i++) {
-      const groupA = groupIndex.get(normalizeClientKey(labeled[i].name))!;
-      for (let j = i + 1; j < labeled.length; j++) {
-        const groupB = groupIndex.get(normalizeClientKey(labeled[j].name))!;
-        if (groupA === groupB || !itemsTouch(labeled[i], labeled[j])) continue;
-        neighbors.get(groupA)!.add(groupB);
-        neighbors.get(groupB)!.add(groupA);
-      }
+      areas.set(fKey, Math.min(areas.get(fKey) ?? Infinity, item.width * item.length));
     }
   }
 
@@ -216,12 +239,57 @@ const buildClientGraph = (bays: DeckBay[]) => {
     );
   }
 
-  return { groups, groupIndex, neighbors };
+  const weights = groups.map(() => new Array<number>(groups.length).fill(0));
+  for (const bay of bays) {
+    const labeled = bay.items.filter(isLabeledItem);
+    for (let i = 0; i < labeled.length; i++) {
+      const groupA = groupIndex.get(normalizeClientKey(labeled[i].name))!;
+      for (let j = i + 1; j < labeled.length; j++) {
+        const groupB = groupIndex.get(normalizeClientKey(labeled[j].name))!;
+        if (groupA === groupB) continue;
+        const weight = proximityWeight(labeled[i], labeled[j]);
+        if (weight > weights[groupA][groupB]) {
+          weights[groupA][groupB] = weight;
+          weights[groupB][groupA] = weight;
+        }
+      }
+    }
+  }
+
+  return { groups, groupIndex, weights };
 };
 
-/* --- Assegnazione delle famiglie ------------------------------------------ */
+/* --- Assegnazione delle famiglie (costo globale + ricerca locale) ---------- */
 
-/** Mescolamento Fisher–Yates degli indici di famiglia (spareggi casuali). */
+/**
+ * Costo di una coppia di clienti con le famiglie date:
+ * `REUSE_PENALTY` se condividono la famiglia (ovunque siano) +
+ * peso di vicinanza × somiglianza di tonalità.
+ */
+const pairCost = (weight: number, familyA: number, familyB: number): number =>
+  (familyA === familyB ? REUSE_PENALTY : 0) + weight * SIMILARITY[familyA][familyB];
+
+/** Contributo di un cliente al costo totale (somma delle sue coppie). */
+const rowCost = (weights: number[][], assigned: number[], group: number): number => {
+  let total = 0;
+  for (let other = 0; other < assigned.length; other++) {
+    if (other !== group) total += pairCost(weights[group][other], assigned[group], assigned[other]);
+  }
+  return total;
+};
+
+/** Costo globale di un'assegnazione (ogni coppia contata una volta). */
+export const assignmentCost = (weights: number[][], assigned: number[]): number => {
+  let total = 0;
+  for (let a = 0; a < assigned.length; a++) {
+    for (let b = a + 1; b < assigned.length; b++) {
+      total += pairCost(weights[a][b], assigned[a], assigned[b]);
+    }
+  }
+  return total;
+};
+
+/** Permutazione casuale Fisher–Yates degli indici di famiglia. */
 const shuffledFamilies = (rng: () => number): number[] => {
   const order = AUTO_COLOR_FAMILIES.map((_, index) => index);
   for (let i = order.length - 1; i > 0; i--) {
@@ -232,46 +300,76 @@ const shuffledFamilies = (rng: () => number): number[] => {
 };
 
 /**
- * Assegna una famiglia a ogni cliente, in ordine di carico (greedy):
- *  - candidati = famiglie mai usate; esaurite quelle, famiglie non usate dai
- *    vicini; in ultima istanza tutte;
- *  - punteggio = distanza di tonalità minima dai vicini già colorati;
- *  - scelta casuale fra i candidati entro `RANDOM_SLACK_RATIO` del migliore.
+ * Una discesa di ricerca locale da una partenza casuale: per ogni cliente si
+ * prova ogni altra famiglia, sia **assegnandola** sia **scambiandola** col
+ * cliente che già la usa, e si accetta ogni mossa che abbassa il costo, finché
+ * nessuna mossa migliora più. Le variazioni di costo si calcolano solo sulle
+ * righe toccate (O(clienti) per mossa).
  */
-const assignFamilies = (
-  groupCount: number,
-  neighbors: Map<number, Set<number>>,
-  rng: () => number
-): number[] => {
-  const assigned: number[] = new Array(groupCount).fill(-1);
-  const used = new Set<number>();
+const localSearch = (weights: number[][], rng: () => number) => {
+  const count = weights.length;
   const order = shuffledFamilies(rng);
+  const assigned = Array.from({ length: count }, (_, i) => order[i % order.length]);
+  let cost = assignmentCost(weights, assigned);
 
-  for (let group = 0; group < groupCount; group++) {
-    const neighborFamilies = [...(neighbors.get(group) ?? [])]
-      .map((neighbor) => assigned[neighbor])
-      .filter((family) => family >= 0);
+  for (let improved = true; improved; ) {
+    improved = false;
+    for (let group = 0; group < count; group++) {
+      for (let family = 0; family < AUTO_COLOR_FAMILIES.length; family++) {
+        const current = assigned[group];
+        if (family === current) continue;
 
-    let candidates = order.filter((family) => !used.has(family));
-    if (candidates.length === 0) {
-      candidates = order.filter((family) => !neighborFamilies.includes(family));
+        // Mossa 1: assegnazione diretta.
+        const before = rowCost(weights, assigned, group);
+        assigned[group] = family;
+        const deltaAssign = rowCost(weights, assigned, group) - before;
+        assigned[group] = current;
+
+        // Mossa 2: scambio con il cliente che già usa la famiglia.
+        const holder = assigned.indexOf(family);
+        let deltaSwap = Infinity;
+        if (holder >= 0) {
+          const beforePair =
+            rowCost(weights, assigned, group) +
+            rowCost(weights, assigned, holder) -
+            pairCost(weights[group][holder], current, family);
+          assigned[group] = family;
+          assigned[holder] = current;
+          deltaSwap =
+            rowCost(weights, assigned, group) +
+            rowCost(weights, assigned, holder) -
+            pairCost(weights[group][holder], family, current) -
+            beforePair;
+          assigned[group] = current;
+          assigned[holder] = family;
+        }
+
+        const delta = Math.min(deltaAssign, deltaSwap);
+        if (delta < -1e-9) {
+          if (deltaSwap <= deltaAssign) assigned[holder] = current;
+          assigned[group] = family;
+          cost += delta;
+          improved = true;
+        }
+      }
     }
-    if (candidates.length === 0) candidates = order;
-
-    const score = (family: number): number =>
-      neighborFamilies.length === 0
-        ? 180
-        : Math.min(...neighborFamilies.map((other) => hueDistance(family, other)));
-
-    const best = Math.max(...candidates.map(score));
-    const shortlist = candidates.filter((family) => score(family) >= best * RANDOM_SLACK_RATIO);
-    const chosen = shortlist[Math.floor(rng() * shortlist.length)] ?? candidates[0];
-
-    assigned[group] = chosen;
-    used.add(chosen);
   }
 
-  return assigned;
+  return { assigned, cost };
+};
+
+/**
+ * Famiglia di ogni cliente: `SEARCH_RESTARTS` discese da partenze casuali, poi
+ * estrazione casuale fra le soluzioni quasi-ottime.
+ */
+const assignFamilies = (weights: number[][], rng: () => number): number[] => {
+  if (weights.length === 0) return [];
+  const solutions = Array.from({ length: SEARCH_RESTARTS }, () => localSearch(weights, rng));
+  const best = Math.min(...solutions.map((solution) => solution.cost));
+  const nearBest = solutions.filter(
+    (solution) => solution.cost <= best * NEAR_BEST_RATIO + NEAR_BEST_SLACK
+  );
+  return nearBest[Math.floor(rng() * nearBest.length)].assigned;
 };
 
 /* --- API pubblica ------------------------------------------------------------ */
@@ -284,8 +382,8 @@ const assignFamilies = (
  * @param rng  Sorgente casuale in [0, 1) — `Math.random` di default.
  */
 export const autoColorFleet = (bays: DeckBay[], rng: () => number = Math.random): DeckBay[] => {
-  const { groups, groupIndex, neighbors } = buildClientGraph(bays);
-  const families = assignFamilies(groups.length, neighbors, rng);
+  const { groups, groupIndex, weights } = buildClientGraph(bays);
+  const families = assignFamilies(weights, rng);
 
   const colorFor = (item: PlacedItem): string => {
     if (!isLabeledItem(item)) return AUTO_COLOR_UNLABELED;

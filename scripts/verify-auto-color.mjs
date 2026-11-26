@@ -9,10 +9,12 @@
  *    1. pulsante accanto alla densità etichette, spento senza etichette;
  *    2. GROUP BY etichetta (trim / maiuscole): stesso cliente → stessa famiglia
  *       su TUTTI i mezzi; stesso cliente + formato → stessa tinta;
- *    3. clienti diversi → famiglie diverse (11 clienti ≤ 13 famiglie);
+ *    3. clienti diversi → famiglie diverse (11 clienti ≤ 12 famiglie);
  *    4. formati diversi → sfumature diverse, il più piccolo più chiaro
  *       (EUR < INDU; CUSTOM per misure);
- *    5. clienti vicini in 2D (anche affiancati) → famiglie diverse;
+ *    5. clienti vicini in 2D (anche affiancati) → famiglie diverse e, su 25
+ *       varianti casuali, tonalità lontane: contigui ≥ 40°, vicini non contigui
+ *       entro 150 cm ≥ 30° (il caso reale GRAND LIEU / PERASSAY ≥ 40°);
  *    6. colli senza etichetta (vuota o di catalogo) → grigio riservato;
  *    7. contrasto testo `slate-800` ≥ 4,5 : 1 su ogni tinta;
  *    8. la selezione è ignorata, posizioni e misure restano intatte;
@@ -42,7 +44,6 @@ const FAMILIES = {
   sky: ['#BAE6FD', '#99DBFD', '#75D0FC'],
   blue: ['#BFDBFE', '#A6CEFE', '#8DC1FD'],
   violet: ['#DDD6FE', '#D0C5FE', '#C4B5FD'],
-  purple: ['#E9D5FF', '#E0C3FF', '#D6B0FE'],
   fuchsia: ['#F5D0FE', '#F2BAFD', '#EFA3FC'],
   pink: ['#FBCFE8', '#FABADD', '#F9A4D2'],
 };
@@ -178,6 +179,40 @@ const ADJACENT_PAIRS = (() => {
     }
   }
   return [...pairs].map((p) => p.split(' | '));
+})();
+
+/** Distanza (cm) fra i bordi più prossimi di due colli, al netto della tolleranza di contatto. */
+const edgeGap = (a, b) => {
+  const gapX = Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width), 0);
+  const gapY = Math.max(a.y - (b.y + b.length), b.y - (a.y + a.length), 0);
+  return Math.max(0, Math.hypot(gapX, gapY) - ADJACENCY_TOLERANCE_CM);
+};
+
+/** Soglia della vicinanza "a colpo d'occhio" verificata (cm, non contigui). */
+const NEAR_GAP_CM = 150;
+
+/**
+ * Coppie di clienti **vicini ma non contigui** (stesso mezzo, bordi più
+ * prossimi entro `NEAR_GAP_CM`): il caso reale "ZESTE @GRAND LIEU" /
+ * "PERASSAY" (qui CLIENTE E / CLIENTE H, 60 cm) rientra in questa classe.
+ */
+const NEAR_PAIRS = (() => {
+  const best = new Map();
+  for (const bay of FIXTURE.bays) {
+    const labeled = bay.items.filter(isLabeled);
+    for (let i = 0; i < labeled.length; i++) {
+      for (let j = i + 1; j < labeled.length; j++) {
+        const a = clientKey(labeled[i].name);
+        const b = clientKey(labeled[j].name);
+        if (a === b) continue;
+        const key = [a, b].sort().join(' | ');
+        best.set(key, Math.min(best.get(key) ?? Infinity, edgeGap(labeled[i], labeled[j])));
+      }
+    }
+  }
+  return [...best.entries()]
+    .filter(([, gap]) => gap > 0 && gap <= NEAR_GAP_CM)
+    .map(([key, gap]) => [...key.split(' | '), gap]);
 })();
 
 const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
@@ -508,7 +543,7 @@ const main = async () => {
   // Controllo statico della palette (indipendente dal browser).
   const allShades = Object.values(FAMILIES).flat();
   const worst = Math.min(...allShades.map((hex) => contrast(hex, LABEL_TEXT)));
-  check('palette: 13 famiglie × 3 sfumature, contrasto testo ≥ 4,5 : 1', allShades.length === 39 && worst >= 4.5,
+  check('palette: 12 famiglie × 3 sfumature, contrasto testo ≥ 4,5 : 1', allShades.length === 36 && worst >= 4.5,
     `minimo ${worst.toFixed(2)} : 1`);
   const steps = Object.values(FAMILIES).flatMap((s) => [oklabL(s[0]) - oklabL(s[1]), oklabL(s[1]) - oklabL(s[2])]);
   check('palette: passo di sfumatura uniforme fra tutte le famiglie (ΔL OKLab ≈ 0,042)',
@@ -609,6 +644,35 @@ const main = async () => {
     await pressUndo(cdp);
     check('Ctrl + Z dopo la variante 3 torna esattamente alla variante 2',
       validateVariant('dopo Undo', await readScene(cdp)) === v2);
+
+    /* 7) Vicinanza "a colpo d'occhio" su molte varianti casuali ---------- */
+    const familiesOf = (scene) => {
+      const map = new Map();
+      for (const [id, { item }] of FIXTURE_ITEMS) {
+        if (isLabeled(item)) map.set(clientKey(item.name), SHADE_OF.get(scene[id]?.fill)?.family);
+      }
+      return map;
+    };
+    const RUNS = 25;
+    let minTouch = 180;
+    let minNear = 180;
+    let minEH = 180;
+    let allDistinct = true;
+    for (let run = 0; run < RUNS; run++) {
+      await clickElement(cdp, 'btn-auto-color');
+      const fam = familiesOf(await readScene(cdp));
+      if (new Set(fam.values()).size !== fam.size || [...fam.values()].some((f) => !f)) allDistinct = false;
+      for (const [a, b] of ADJACENT_PAIRS) minTouch = Math.min(minTouch, familyHueDistance(fam.get(a), fam.get(b)));
+      for (const [a, b] of NEAR_PAIRS) minNear = Math.min(minNear, familyHueDistance(fam.get(a), fam.get(b)));
+      minEH = Math.min(minEH, familyHueDistance(fam.get('CLIENTE E'), fam.get('CLIENTE H')));
+    }
+    check(`${RUNS} varianti: clienti sempre su famiglie distinte`, allDistinct);
+    check(`${RUNS} varianti: clienti contigui ≥ 40° di tonalità (${ADJACENT_PAIRS.length} coppie)`, minTouch >= 40,
+      `minimo ${minTouch.toFixed(0)}°`);
+    check(`${RUNS} varianti: clienti vicini non contigui (≤ ${NEAR_GAP_CM} cm) ≥ 30° (${NEAR_PAIRS.length} coppie)`,
+      minNear >= 30, `minimo ${minNear.toFixed(0)}°`);
+    check(`${RUNS} varianti: caso reale E / H (60 cm, ex GRAND LIEU / PERASSAY) ≥ 40°`, minEH >= 40,
+      `minimo ${minEH.toFixed(0)}°`);
 
     check('variante 1 valida', v1 !== null);
     check('nessun errore in console', cdp.consoleErrors.length === 0, cdp.consoleErrors.join(' | '));
