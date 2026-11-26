@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize, Minus, Plus } from 'lucide-react';
+import { Maximize, Minus, Palette, Plus } from 'lucide-react';
 import type {
   PlacedItem,
   ItemPositionUpdate,
@@ -496,6 +496,13 @@ interface TruckCanvasProps {
   /** Densità delle etichette stampate dentro i colli. */
   labelDensity: LabelDensity;
   onChangeLabelDensity: (density: LabelDensity) => void;
+  /**
+   * **Colora per cliente** (`#btn-auto-color`, accanto alla densità etichette):
+   * ricolora l'intera flotta per etichetta, nuova variante a ogni clic.
+   */
+  onAutoColor?: () => void;
+  /** `false` se nessun collo della flotta ha un'etichetta cliente (pulsante spento). */
+  canAutoColor?: boolean;
   /** Cambio del Mezzo Attivo (click sull'header dello stallo o sul suo pianale). */
   onSelectBay: (bayId: string) => void;
   onSelectItems: (ids: string[]) => void;
@@ -536,6 +543,8 @@ export const TruckCanvas: React.FC<TruckCanvasProps> = ({
   selectedNoteId,
   labelDensity,
   onChangeLabelDensity,
+  onAutoColor,
+  canAutoColor = false,
   onSelectBay,
   onSelectItems,
   onSelectNote,
@@ -2411,31 +2420,51 @@ export const TruckCanvas: React.FC<TruckCanvasProps> = ({
       {/* HUD flottante (basso a sinistra): densità etichette + Zoom & Pan.
           `print:hidden`: l'HUD non deve comparire sulla scheda A4 stampata. */}
       <div className="canvas-hud print:hidden absolute bottom-5 left-5 z-10 flex flex-col items-start gap-1.5">
-        {/* Selettore compatto densità etichette (stile sobrio CAD) */}
-        <div
-          role="group"
-          aria-label="Densità etichette"
-          className="flex items-center gap-0.5 rounded-lg border border-slate-300 bg-white/90 backdrop-blur-sm px-1 py-0.5 shadow-sm"
-        >
-          {LABEL_DENSITY_OPTIONS.map((option) => {
-            const isActive = labelDensity === option.value;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                onClick={() => onChangeLabelDensity(option.value)}
-                title={option.title}
-                aria-pressed={isActive}
-                className={`rounded px-2 py-1 text-[10px] leading-none transition ${
-                  isActive
-                    ? 'bg-slate-800 text-white font-bold'
-                    : 'text-slate-500 hover:text-slate-700 font-medium hover:bg-slate-100'
-                }`}
-              >
-                {option.label}
-              </button>
-            );
-          })}
+        {/* Riga etichette: selettore densità + "Colora per cliente" accanto. */}
+        <div className="flex items-center gap-1.5">
+          {/* Selettore compatto densità etichette (stile sobrio CAD) */}
+          <div
+            role="group"
+            aria-label="Densità etichette"
+            className="flex items-center gap-0.5 rounded-lg border border-slate-300 bg-white/90 backdrop-blur-sm px-1 py-0.5 shadow-sm"
+          >
+            {LABEL_DENSITY_OPTIONS.map((option) => {
+              const isActive = labelDensity === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => onChangeLabelDensity(option.value)}
+                  title={option.title}
+                  aria-pressed={isActive}
+                  className={`rounded px-2 py-1 text-[10px] leading-none transition ${
+                    isActive
+                      ? 'bg-slate-800 text-white font-bold'
+                      : 'text-slate-500 hover:text-slate-700 font-medium hover:bg-slate-100'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Colora per cliente: una tinta per etichetta, una sfumatura per
+              formato, su tutta la flotta. Nuova variante a ogni clic. */}
+          {onAutoColor && (
+            <button
+              id="btn-auto-color"
+              type="button"
+              onClick={onAutoColor}
+              disabled={!canAutoColor}
+              title="Colora per cliente: una tinta per etichetta, sfumature per formato (nuova variante a ogni clic)"
+              aria-label="Colora per cliente"
+              className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white/90 backdrop-blur-sm px-2 py-1 text-[10px] font-medium leading-none text-slate-600 shadow-sm transition hover:bg-slate-100 hover:text-blue-600 disabled:opacity-40 disabled:hover:bg-white/90 disabled:hover:text-slate-600"
+            >
+              <Palette className="h-3.5 w-3.5" />
+              Colora
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-0.5 rounded-lg border border-slate-300 bg-white/85 backdrop-blur-sm px-1.5 py-1 shadow-sm">

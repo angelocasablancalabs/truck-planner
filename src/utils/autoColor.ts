@@ -1,0 +1,302 @@
+import type { DeckBay, PlacedItem } from '../types';
+import { CUSTOM_PALLET, PALLET_CATALOG } from '../constants';
+
+/* -------------------------------------------------------------------------- *
+ *  COLORAZIONE AUTOMATICA PER CLIENTE ("Colora per cliente")
+ *
+ *  Funzione pura: entra la flotta, esce la flotta ricolorata. Nessuno stato
+ *  React, nessun effetto collaterale — la casualità arriva da `rng`, iniettabile.
+ *
+ *  Regole (concordate con l'utente sul caso reale `XA846JG (LD2)`):
+ *    1. GROUP BY etichetta: la chiave è il nome del collo ripulito (trim, spazi
+ *       interni compattati, maiuscolo). Lo stesso cliente ha la stessa tinta su
+ *       TUTTI i mezzi della flotta.
+ *    2. Formato = sfumatura: dentro un cliente i formati sono ordinati per
+ *       superficie e il più piccolo prende la sfumatura più chiara
+ *       ("piccolo chiaro, grande scuro").
+ *    3. Vicinanza 2D: due clienti sono vicini se almeno due loro colli dello
+ *       stesso mezzo si toccano (tolleranza `ADJACENCY_TOLERANCE_CM`), anche
+ *       affiancati a sinistra / destra. I vicini ricevono tinte lontane sul
+ *       cerchio cromatico (tonalità OKLCH).
+ *    4. Un cliente nuovo prende sempre una tinta non ancora usata; si riusa una
+ *       tinta solo a famiglie esaurite, e prima di tutto fra clienti non vicini.
+ *    5. Colli senza etichetta (nome vuoto o nome di catalogo, es. `PLT EUR`):
+ *       grigio riservato `AUTO_COLOR_UNLABELED`, escluso dalla palette.
+ * -------------------------------------------------------------------------- */
+
+/** Famiglia cromatica della palette automatica: 4 sfumature dalla più chiara. */
+export interface AutoColorFamily {
+  id: string;
+  /** Sfumature pastello, dalla più chiara (indice 0) alla più decisa (indice 3). */
+  shades: readonly [string, string, string, string];
+}
+
+/**
+ * Palette dedicata alla colorazione automatica (indipendente dalla matrice
+ * manuale 7 × 3 di `COLOR_FAMILIES`): 13 famiglie distribuite sul cerchio
+ * cromatico, sfumature Tailwind 100 → 400. Il grigio è volutamente escluso:
+ * resta il colore dei colli senza etichetta. Ogni tinta garantisce un contrasto
+ * ≥ 4,5 : 1 con il testo delle etichette (`slate-800`).
+ */
+export const AUTO_COLOR_FAMILIES: readonly AutoColorFamily[] = [
+  { id: 'red', shades: ['#FEE2E2', '#FECACA', '#FCA5A5', '#F87171'] },
+  { id: 'orange', shades: ['#FFEDD5', '#FED7AA', '#FDBA74', '#FB923C'] },
+  { id: 'yellow', shades: ['#FEF9C3', '#FEF08A', '#FDE047', '#FACC15'] },
+  { id: 'lime', shades: ['#ECFCCB', '#D9F99D', '#BEF264', '#A3E635'] },
+  { id: 'green', shades: ['#DCFCE7', '#BBF7D0', '#86EFAC', '#4ADE80'] },
+  { id: 'teal', shades: ['#CCFBF1', '#99F6E4', '#5EEAD4', '#2DD4BF'] },
+  { id: 'cyan', shades: ['#CFFAFE', '#A5F3FC', '#67E8F9', '#22D3EE'] },
+  { id: 'sky', shades: ['#E0F2FE', '#BAE6FD', '#7DD3FC', '#38BDF8'] },
+  { id: 'blue', shades: ['#DBEAFE', '#BFDBFE', '#93C5FD', '#60A5FA'] },
+  { id: 'violet', shades: ['#EDE9FE', '#DDD6FE', '#C4B5FD', '#A78BFA'] },
+  { id: 'purple', shades: ['#F3E8FF', '#E9D5FF', '#D8B4FE', '#C084FC'] },
+  { id: 'fuchsia', shades: ['#FAE8FF', '#F5D0FE', '#F0ABFC', '#E879F9'] },
+  { id: 'pink', shades: ['#FCE7F3', '#FBCFE8', '#F9A8D4', '#F472B6'] },
+];
+
+/** Grigio riservato ai colli senza etichetta (slate-200): mai usato dalla palette. */
+export const AUTO_COLOR_UNLABELED = '#E2E8F0';
+
+/** Tolleranza (cm) entro cui due colli "si toccano": la stessa dello snap magnetico. */
+export const ADJACENCY_TOLERANCE_CM = 5;
+
+/**
+ * Margine di casualità: fra le tinte libere si sceglie a caso fra quelle con
+ * distanza dai vicini ≥ `RANDOM_SLACK_RATIO` × la migliore. Così ogni clic dà
+ * una variante diversa senza mai sacrificare davvero il contrasto.
+ */
+const RANDOM_SLACK_RATIO = 0.75;
+
+/* --- Etichette ------------------------------------------------------------- */
+
+/** Chiave di raggruppamento del cliente: trim, spazi compattati, maiuscolo. */
+export const normalizeClientKey = (name: string): string =>
+  name.trim().replace(/\s+/g, ' ').toLocaleUpperCase('it-IT');
+
+/** Nomi di default dei colli (catalogo + collo custom): non sono etichette cliente. */
+const DEFAULT_ITEM_NAMES = new Set(
+  [...PALLET_CATALOG, CUSTOM_PALLET].map((pallet) => normalizeClientKey(pallet.name))
+);
+
+/** `true` se il collo porta un'etichetta cliente vera (non vuota, non di catalogo). */
+export const isLabeledItem = (item: PlacedItem): boolean => {
+  const key = normalizeClientKey(item.name ?? '');
+  return key !== '' && !DEFAULT_ITEM_NAMES.has(key);
+};
+
+/** `true` se almeno un collo della flotta ha un'etichetta cliente. */
+export const fleetHasLabeledItems = (bays: DeckBay[]): boolean =>
+  bays.some((bay) => bay.items.some(isLabeledItem));
+
+/* --- Formati ---------------------------------------------------------------- */
+
+/**
+ * Chiave di formato: il codice di catalogo; per i colli `CUSTOM` contano anche
+ * le misure (lato corto × lato lungo, indipendenti dalla rotazione).
+ */
+const formatKey = (item: PlacedItem): string => {
+  if (item.code !== CUSTOM_PALLET.code) return item.code;
+  const short = Math.min(item.width, item.length);
+  const long = Math.max(item.width, item.length);
+  return `${item.code}:${short}x${long}`;
+};
+
+/**
+ * Indici di sfumatura per `count` formati ordinati dal più piccolo al più grande.
+ * Un formato solo prende la sfumatura intermedia chiara; due formati usano
+ * chiaro / deciso per una distinzione netta; oltre il quarto le sfumature si
+ * ripetono (4 disponibili).
+ */
+const shadeIndexes = (count: number): number[] => {
+  if (count <= 1) return [1];
+  if (count === 2) return [1, 3];
+  if (count === 3) return [1, 2, 3];
+  return Array.from({ length: count }, (_, i) => Math.round((i * 3) / (count - 1)));
+};
+
+/* --- Tonalità percettiva (OKLCH) ------------------------------------------ */
+
+const srgbToLinear = (channel: number): number =>
+  channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+
+/** Tonalità OKLCH (gradi 0–360) di un colore esadecimale `#RRGGBB`. */
+export const oklchHue = (hex: string): number => {
+  const value = Number.parseInt(hex.slice(1), 16);
+  const r = srgbToLinear(((value >> 16) & 255) / 255);
+  const g = srgbToLinear(((value >> 8) & 255) / 255);
+  const b = srgbToLinear((value & 255) / 255);
+
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+
+  const labA = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+  const labB = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  const hue = (Math.atan2(labB, labA) * 180) / Math.PI;
+  return hue < 0 ? hue + 360 : hue;
+};
+
+/** Tonalità di riferimento di ogni famiglia (sfumatura 300, la più satura "media"). */
+const FAMILY_HUES = AUTO_COLOR_FAMILIES.map((family) => oklchHue(family.shades[2]));
+
+/** Distanza angolare (0–180°) fra due famiglie sul cerchio cromatico. */
+const hueDistance = (familyA: number, familyB: number): number => {
+  const delta = Math.abs(FAMILY_HUES[familyA] - FAMILY_HUES[familyB]);
+  return Math.min(delta, 360 - delta);
+};
+
+/* --- Gruppi e vicinanza ----------------------------------------------------- */
+
+interface ClientGroup {
+  key: string;
+  /** Formati del cliente, ordinati dal più piccolo al più grande. */
+  formats: string[];
+}
+
+/** Due colli si toccano (o quasi) se entrambi gli scarti assiali sono ≤ tolleranza. */
+const itemsTouch = (a: PlacedItem, b: PlacedItem): boolean => {
+  const gapX = Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width), 0);
+  const gapY = Math.max(a.y - (b.y + b.length), b.y - (a.y + a.length), 0);
+  return gapX <= ADJACENCY_TOLERANCE_CM && gapY <= ADJACENCY_TOLERANCE_CM;
+};
+
+/**
+ * Clienti della flotta nell'ordine di carico (mezzo per mezzo, poi Cabina →
+ * Porte, sinistra → destra) e grafo di vicinanza fra clienti.
+ */
+const buildClientGraph = (bays: DeckBay[]) => {
+  const groups: ClientGroup[] = [];
+  const groupIndex = new Map<string, number>();
+  const formatAreas = new Map<string, Map<string, number>>();
+  const neighbors = new Map<number, Set<number>>();
+
+  for (const bay of bays) {
+    const labeled = bay.items
+      .filter(isLabeledItem)
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+
+    for (const item of labeled) {
+      const key = normalizeClientKey(item.name);
+      if (!groupIndex.has(key)) {
+        groupIndex.set(key, groups.length);
+        groups.push({ key, formats: [] });
+        formatAreas.set(key, new Map());
+        neighbors.set(groupIndex.get(key)!, new Set());
+      }
+      // Superficie rappresentativa del formato: la minima fra i suoi colli
+      // (lo Sfuso, per esempio, ha lunghezze diverse sotto lo stesso codice).
+      const areas = formatAreas.get(key)!;
+      const fKey = formatKey(item);
+      const area = item.width * item.length;
+      areas.set(fKey, Math.min(areas.get(fKey) ?? Infinity, area));
+    }
+
+    for (let i = 0; i < labeled.length; i++) {
+      const groupA = groupIndex.get(normalizeClientKey(labeled[i].name))!;
+      for (let j = i + 1; j < labeled.length; j++) {
+        const groupB = groupIndex.get(normalizeClientKey(labeled[j].name))!;
+        if (groupA === groupB || !itemsTouch(labeled[i], labeled[j])) continue;
+        neighbors.get(groupA)!.add(groupB);
+        neighbors.get(groupB)!.add(groupA);
+      }
+    }
+  }
+
+  for (const group of groups) {
+    const areas = formatAreas.get(group.key)!;
+    group.formats = [...areas.keys()].sort(
+      (a, b) => areas.get(a)! - areas.get(b)! || a.localeCompare(b)
+    );
+  }
+
+  return { groups, groupIndex, neighbors };
+};
+
+/* --- Assegnazione delle famiglie ------------------------------------------ */
+
+/** Mescolamento Fisher–Yates degli indici di famiglia (spareggi casuali). */
+const shuffledFamilies = (rng: () => number): number[] => {
+  const order = AUTO_COLOR_FAMILIES.map((_, index) => index);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order;
+};
+
+/**
+ * Assegna una famiglia a ogni cliente, in ordine di carico (greedy):
+ *  - candidati = famiglie mai usate; esaurite quelle, famiglie non usate dai
+ *    vicini; in ultima istanza tutte;
+ *  - punteggio = distanza di tonalità minima dai vicini già colorati;
+ *  - scelta casuale fra i candidati entro `RANDOM_SLACK_RATIO` del migliore.
+ */
+const assignFamilies = (
+  groupCount: number,
+  neighbors: Map<number, Set<number>>,
+  rng: () => number
+): number[] => {
+  const assigned: number[] = new Array(groupCount).fill(-1);
+  const used = new Set<number>();
+  const order = shuffledFamilies(rng);
+
+  for (let group = 0; group < groupCount; group++) {
+    const neighborFamilies = [...(neighbors.get(group) ?? [])]
+      .map((neighbor) => assigned[neighbor])
+      .filter((family) => family >= 0);
+
+    let candidates = order.filter((family) => !used.has(family));
+    if (candidates.length === 0) {
+      candidates = order.filter((family) => !neighborFamilies.includes(family));
+    }
+    if (candidates.length === 0) candidates = order;
+
+    const score = (family: number): number =>
+      neighborFamilies.length === 0
+        ? 180
+        : Math.min(...neighborFamilies.map((other) => hueDistance(family, other)));
+
+    const best = Math.max(...candidates.map(score));
+    const shortlist = candidates.filter((family) => score(family) >= best * RANDOM_SLACK_RATIO);
+    const chosen = shortlist[Math.floor(rng() * shortlist.length)] ?? candidates[0];
+
+    assigned[group] = chosen;
+    used.add(chosen);
+  }
+
+  return assigned;
+};
+
+/* --- API pubblica ------------------------------------------------------------ */
+
+/**
+ * Ricolora l'intera flotta per cliente. Restituisce **nuovi** stalli (gli input
+ * non vengono mai mutati); posizioni, misure, ID, note e bordi restano intatti.
+ *
+ * @param bays Flotta corrente (da 1 a `MAX_BAYS` stalli).
+ * @param rng  Sorgente casuale in [0, 1) — `Math.random` di default.
+ */
+export const autoColorFleet = (bays: DeckBay[], rng: () => number = Math.random): DeckBay[] => {
+  const { groups, groupIndex, neighbors } = buildClientGraph(bays);
+  const families = assignFamilies(groups.length, neighbors, rng);
+
+  const colorFor = (item: PlacedItem): string => {
+    if (!isLabeledItem(item)) return AUTO_COLOR_UNLABELED;
+    const index = groupIndex.get(normalizeClientKey(item.name))!;
+    const group = groups[index];
+    const shades = shadeIndexes(group.formats.length);
+    const shade = shades[group.formats.indexOf(formatKey(item))];
+    return AUTO_COLOR_FAMILIES[families[index]].shades[shade];
+  };
+
+  return bays.map((bay) => ({
+    ...bay,
+    items: bay.items.map((item) => ({ ...item, color: colorFor(item) })),
+  }));
+};
+
+/** `true` se almeno un collo ha cambiato tinta fra le due flotte (stesso ordine). */
+export const fleetColorsDiffer = (before: DeckBay[], after: DeckBay[]): boolean =>
+  before.some((bay, bayIdx) =>
+    bay.items.some((item, itemIdx) => item.color !== after[bayIdx]?.items[itemIdx]?.color)
+  );

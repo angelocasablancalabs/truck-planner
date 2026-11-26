@@ -25,6 +25,7 @@ import { NoteInspector } from './components/NoteInspector';
 import { PrintReport } from './components/PrintReport';
 import { isPickerAbortError, saveProjectWithHandle } from './utils/fileStorage';
 import { PLATE_MAX_LENGTH } from './utils/plateBadge';
+import { autoColorFleet, fleetColorsDiffer, fleetHasLabeledItems } from './utils/autoColor';
 import {
   calculateDockDisplacement,
   calculateSnapPosition,
@@ -856,6 +857,34 @@ export default function App() {
     [updateActiveItems, pushSnapshot, captureSnapshot]
   );
 
+  /**
+   * **Colora per cliente** (pulsante `#btn-auto-color` nell'HUD del canvas):
+   * ricolora TUTTA la flotta raggruppando i colli per etichetta — una tinta per
+   * cliente, una sfumatura per formato, tinte lontane fra clienti vicini (vedi
+   * `utils/autoColor.ts`). La selezione è ignorata.
+   *
+   * Seconda eccezione documentata alla regola "una sola porta d'ingresso"
+   * (AGENTS.md §4-bis, regola 2): come il travaso, tocca più stalli e deve farlo
+   * nella **stessa** transizione di stato. Vale UN solo passo di Undo.
+   *
+   * La nuova flotta è calcolata **fuori** dall'updater (React 19 lo invoca due
+   * volte in StrictMode: dentro, la casualità produrrebbe due varianti). Ogni
+   * clic deve dare una variante diversa: si ritenta finché almeno una tinta
+   * cambia; se nulla cambia non si scrive alcun passo in cronologia.
+   */
+  const handleAutoColorFleet = useCallback(() => {
+    if (!fleetHasLabeledItems(bays)) return;
+
+    let next = autoColorFleet(bays);
+    for (let attempt = 1; attempt < 8 && !fleetColorsDiffer(bays, next); attempt++) {
+      next = autoColorFleet(bays);
+    }
+    if (!fleetColorsDiffer(bays, next)) return;
+
+    pushSnapshot(captureSnapshot());
+    setBays(next);
+  }, [bays, pushSnapshot, captureSnapshot]);
+
   // Rotazione di 90 gradi ancorata al baricentro, con riallineamento magnetico.
   // Opera su tutti i colli selezionati (batch), ciascuno sul proprio baricentro.
   const handleRotateSelected = useCallback(() => {
@@ -1468,6 +1497,8 @@ export default function App() {
             selectedNoteId={selectedNoteId}
             labelDensity={labelDensity}
             onChangeLabelDensity={setLabelDensity}
+            onAutoColor={handleAutoColorFleet}
+            canAutoColor={fleetHasLabeledItems(bays)}
             onSelectBay={handleSelectBay}
             onSelectItems={handleSelectItems}
             onSelectNote={handleSelectNote}
