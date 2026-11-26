@@ -181,6 +181,18 @@ const ADJACENT_PAIRS = (() => {
   return [...pairs].map((p) => p.split(' | '));
 })();
 
+/** Coppie di clienti che condividono almeno un mezzo (distribuzione globale delle tinte). */
+const SAME_BAY_PAIRS = (() => {
+  const pairs = new Set();
+  for (const bay of FIXTURE.bays) {
+    const keys = [...new Set(bay.items.filter(isLabeled).map((item) => clientKey(item.name)))];
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) pairs.add([keys[i], keys[j]].sort().join(' | '));
+    }
+  }
+  return [...pairs].map((p) => p.split(' | '));
+})();
+
 /** Distanza (cm) fra i bordi più prossimi di due colli, al netto della tolleranza di contatto. */
 const edgeGap = (a, b) => {
   const gapX = Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width), 0);
@@ -657,6 +669,7 @@ const main = async () => {
     let minTouch = 180;
     let minNear = 180;
     let minEH = 180;
+    let minGlobal = 180;
     let allDistinct = true;
     for (let run = 0; run < RUNS; run++) {
       await clickElement(cdp, 'btn-auto-color');
@@ -665,6 +678,7 @@ const main = async () => {
       for (const [a, b] of ADJACENT_PAIRS) minTouch = Math.min(minTouch, familyHueDistance(fam.get(a), fam.get(b)));
       for (const [a, b] of NEAR_PAIRS) minNear = Math.min(minNear, familyHueDistance(fam.get(a), fam.get(b)));
       minEH = Math.min(minEH, familyHueDistance(fam.get('CLIENTE E'), fam.get('CLIENTE H')));
+      for (const [a, b] of SAME_BAY_PAIRS) minGlobal = Math.min(minGlobal, familyHueDistance(fam.get(a), fam.get(b)));
     }
     check(`${RUNS} varianti: clienti sempre su famiglie distinte`, allDistinct);
     check(`${RUNS} varianti: clienti contigui ≥ 40° di tonalità (${ADJACENT_PAIRS.length} coppie)`, minTouch >= 40,
@@ -673,6 +687,10 @@ const main = async () => {
       minNear >= 30, `minimo ${minNear.toFixed(0)}°`);
     check(`${RUNS} varianti: caso reale E / H (60 cm, ex GRAND LIEU / PERASSAY) ≥ 40°`, minEH >= 40,
       `minimo ${minEH.toFixed(0)}°`);
+    // Distribuzione globale: con 9 clienti su 12 famiglie il massimo ottenibile
+    // è ~28° (prima ~21°, es. ciano / azzurro su clienti lontani).
+    check(`${RUNS} varianti: nessuna coppia di tinte quasi gemelle sullo stesso mezzo (≥ 26°, ${SAME_BAY_PAIRS.length} coppie)`,
+      minGlobal >= 26, `minimo ${minGlobal.toFixed(1)}°`);
 
     check('variante 1 valida', v1 !== null);
     check('nessun errore in console', cdp.consoleErrors.length === 0, cdp.consoleErrors.join(' | '));

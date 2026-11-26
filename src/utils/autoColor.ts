@@ -19,9 +19,13 @@ import { CUSTOM_PALLET, PALLET_CATALOG } from '../constants';
  *       toccano (tolleranza `ADJACENCY_TOLERANCE_CM`), che cala fino a 0 a
  *       `PROXIMITY_RADIUS_CM`. Più due clienti sono vicini, più le loro tinte
  *       devono essere lontane sul cerchio cromatico (tonalità OKLCH).
- *    4. Clienti diversi → famiglie diverse finché la palette basta; oltre, una
+ *    4. Distribuzione globale: sullo stesso mezzo si evitano tinte "quasi
+ *       gemelle" (< `TWIN_HUE_THRESHOLD_DEG`) anche fra clienti lontani, così,
+ *       quando i clienti sono meno delle famiglie, si usa il sottoinsieme di
+ *       tinte più distanziato.
+ *    5. Clienti diversi → famiglie diverse finché la palette basta; oltre, una
  *       famiglia si riusa solo fra clienti lontani.
- *    5. Colli senza etichetta (nome vuoto o nome di catalogo, es. `PLT EUR`):
+ *    6. Colli senza etichetta (nome vuoto o nome di catalogo, es. `PLT EUR`):
  *       grigio riservato `AUTO_COLOR_UNLABELED`, escluso dalla palette.
  *
  *  L'assegnazione minimizza un **costo globale** (vedi `assignmentCost`) con
@@ -87,6 +91,18 @@ export const PROXIMITY_RADIUS_CM = 300;
  * di così sono considerate simili, tanto più quanto più sono vicine.
  */
 export const HUE_SIMILARITY_WINDOW_DEG = 90;
+
+/**
+ * Distribuzione globale: soglia (gradi) sotto cui due famiglie sono "quasi
+ * gemelle" (es. ciano / azzurro 21°, fucsia / rosa 24°) e peso della relativa
+ * penalità, applicata a OGNI coppia di clienti dello stesso mezzo, anche
+ * lontani. Quando i clienti sono meno delle famiglie, l'ottimizzazione sceglie
+ * così il sottoinsieme di tinte più distanziato (con 9 clienti su 12 famiglie
+ * la tonalità minima sale da ~22° a ~28°), senza scavalcare la regola sui
+ * vicini. Penalità lineare: distingue una coppia a 22° da una a 28°.
+ */
+export const TWIN_HUE_THRESHOLD_DEG = 32;
+const TWIN_PENALTY_WEIGHT = 1;
 
 /** Penalità per ogni coppia di clienti con la stessa famiglia (riuso). */
 const REUSE_PENALTY = 10;
@@ -185,6 +201,11 @@ const SIMILARITY = AUTO_COLOR_FAMILIES.map((_, a) =>
   )
 );
 
+/** "Gemellanza" fra due famiglie (0–1): lineare fino a 0 a `TWIN_HUE_THRESHOLD_DEG`. */
+const TWINNESS = AUTO_COLOR_FAMILIES.map((_, a) =>
+  AUTO_COLOR_FAMILIES.map((__, b) => Math.max(0, 1 - hueDistance(a, b) / TWIN_HUE_THRESHOLD_DEG))
+);
+
 /* --- Gruppi e vicinanza ----------------------------------------------------- */
 
 interface ClientGroup {
@@ -207,8 +228,9 @@ const proximityWeight = (a: PlacedItem, b: PlacedItem): number => {
 
 /**
  * Clienti della flotta nell'ordine di carico (mezzo per mezzo, poi Cabina →
- * Porte, sinistra → destra) e matrice simmetrica dei pesi di vicinanza fra
- * clienti (massimo fra le coppie di colli; solo dentro lo stesso mezzo).
+ * Porte, sinistra → destra), matrice simmetrica dei pesi di vicinanza fra
+ * clienti (massimo fra le coppie di colli; solo dentro lo stesso mezzo) e
+ * matrice "stesso mezzo" (1 se i due clienti condividono almeno un mezzo).
  */
 const buildClientGraph = (bays: DeckBay[]) => {
   const groups: ClientGroup[] = [];
@@ -240,6 +262,7 @@ const buildClientGraph = (bays: DeckBay[]) => {
   }
 
   const weights = groups.map(() => new Array<number>(groups.length).fill(0));
+  const sharedBay = groups.map(() => new Array<number>(groups.length).fill(0));
   for (const bay of bays) {
     const labeled = bay.items.filter(isLabeledItem);
     for (let i = 0; i < labeled.length; i++) {
@@ -247,6 +270,8 @@ const buildClientGraph = (bays: DeckBay[]) => {
       for (let j = i + 1; j < labeled.length; j++) {
         const groupB = groupIndex.get(normalizeClientKey(labeled[j].name))!;
         if (groupA === groupB) continue;
+        sharedBay[groupA][groupB] = 1;
+        sharedBay[groupB][groupA] = 1;
         const weight = proximityWeight(labeled[i], labeled[j]);
         if (weight > weights[groupA][groupB]) {
           weights[groupA][groupB] = weight;
@@ -256,34 +281,44 @@ const buildClientGraph = (bays: DeckBay[]) => {
     }
   }
 
-  return { groups, groupIndex, weights };
+  return { groups, groupIndex, graph: { weights, sharedBay } };
 };
 
 /* --- Assegnazione delle famiglie (costo globale + ricerca locale) ---------- */
 
+/** Relazioni fra clienti: pesi di vicinanza e appartenenza allo stesso mezzo. */
+interface ClientGraph {
+  weights: number[][];
+  sharedBay: number[][];
+}
+
 /**
- * Costo di una coppia di clienti con le famiglie date:
- * `REUSE_PENALTY` se condividono la famiglia (ovunque siano) +
- * peso di vicinanza × somiglianza di tonalità.
+ * Costo di una coppia di clienti `a`, `b` con le famiglie date:
+ *  - `REUSE_PENALTY` se condividono la famiglia (ovunque siano);
+ *  - peso di vicinanza × somiglianza di tonalità (regola dei vicini);
+ *  - se stanno sullo stesso mezzo, penalità di "gemellanza" (distribuzione
+ *    globale delle tinte, anche fra clienti lontani).
  */
-const pairCost = (weight: number, familyA: number, familyB: number): number =>
-  (familyA === familyB ? REUSE_PENALTY : 0) + weight * SIMILARITY[familyA][familyB];
+const pairCost = (graph: ClientGraph, a: number, b: number, familyA: number, familyB: number): number =>
+  (familyA === familyB ? REUSE_PENALTY : 0) +
+  graph.weights[a][b] * SIMILARITY[familyA][familyB] +
+  graph.sharedBay[a][b] * TWIN_PENALTY_WEIGHT * TWINNESS[familyA][familyB];
 
 /** Contributo di un cliente al costo totale (somma delle sue coppie). */
-const rowCost = (weights: number[][], assigned: number[], group: number): number => {
+const rowCost = (graph: ClientGraph, assigned: number[], group: number): number => {
   let total = 0;
   for (let other = 0; other < assigned.length; other++) {
-    if (other !== group) total += pairCost(weights[group][other], assigned[group], assigned[other]);
+    if (other !== group) total += pairCost(graph, group, other, assigned[group], assigned[other]);
   }
   return total;
 };
 
 /** Costo globale di un'assegnazione (ogni coppia contata una volta). */
-export const assignmentCost = (weights: number[][], assigned: number[]): number => {
+const assignmentCost = (graph: ClientGraph, assigned: number[]): number => {
   let total = 0;
   for (let a = 0; a < assigned.length; a++) {
     for (let b = a + 1; b < assigned.length; b++) {
-      total += pairCost(weights[a][b], assigned[a], assigned[b]);
+      total += pairCost(graph, a, b, assigned[a], assigned[b]);
     }
   }
   return total;
@@ -306,11 +341,11 @@ const shuffledFamilies = (rng: () => number): number[] => {
  * nessuna mossa migliora più. Le variazioni di costo si calcolano solo sulle
  * righe toccate (O(clienti) per mossa).
  */
-const localSearch = (weights: number[][], rng: () => number) => {
-  const count = weights.length;
+const localSearch = (graph: ClientGraph, rng: () => number) => {
+  const count = graph.weights.length;
   const order = shuffledFamilies(rng);
   const assigned = Array.from({ length: count }, (_, i) => order[i % order.length]);
-  let cost = assignmentCost(weights, assigned);
+  let cost = assignmentCost(graph, assigned);
 
   for (let improved = true; improved; ) {
     improved = false;
@@ -320,9 +355,9 @@ const localSearch = (weights: number[][], rng: () => number) => {
         if (family === current) continue;
 
         // Mossa 1: assegnazione diretta.
-        const before = rowCost(weights, assigned, group);
+        const before = rowCost(graph, assigned, group);
         assigned[group] = family;
-        const deltaAssign = rowCost(weights, assigned, group) - before;
+        const deltaAssign = rowCost(graph, assigned, group) - before;
         assigned[group] = current;
 
         // Mossa 2: scambio con il cliente che già usa la famiglia.
@@ -330,15 +365,15 @@ const localSearch = (weights: number[][], rng: () => number) => {
         let deltaSwap = Infinity;
         if (holder >= 0) {
           const beforePair =
-            rowCost(weights, assigned, group) +
-            rowCost(weights, assigned, holder) -
-            pairCost(weights[group][holder], current, family);
+            rowCost(graph, assigned, group) +
+            rowCost(graph, assigned, holder) -
+            pairCost(graph, group, holder, current, family);
           assigned[group] = family;
           assigned[holder] = current;
           deltaSwap =
-            rowCost(weights, assigned, group) +
-            rowCost(weights, assigned, holder) -
-            pairCost(weights[group][holder], family, current) -
+            rowCost(graph, assigned, group) +
+            rowCost(graph, assigned, holder) -
+            pairCost(graph, group, holder, family, current) -
             beforePair;
           assigned[group] = current;
           assigned[holder] = family;
@@ -362,9 +397,9 @@ const localSearch = (weights: number[][], rng: () => number) => {
  * Famiglia di ogni cliente: `SEARCH_RESTARTS` discese da partenze casuali, poi
  * estrazione casuale fra le soluzioni quasi-ottime.
  */
-const assignFamilies = (weights: number[][], rng: () => number): number[] => {
-  if (weights.length === 0) return [];
-  const solutions = Array.from({ length: SEARCH_RESTARTS }, () => localSearch(weights, rng));
+const assignFamilies = (graph: ClientGraph, rng: () => number): number[] => {
+  if (graph.weights.length === 0) return [];
+  const solutions = Array.from({ length: SEARCH_RESTARTS }, () => localSearch(graph, rng));
   const best = Math.min(...solutions.map((solution) => solution.cost));
   const nearBest = solutions.filter(
     (solution) => solution.cost <= best * NEAR_BEST_RATIO + NEAR_BEST_SLACK
@@ -382,8 +417,8 @@ const assignFamilies = (weights: number[][], rng: () => number): number[] => {
  * @param rng  Sorgente casuale in [0, 1) — `Math.random` di default.
  */
 export const autoColorFleet = (bays: DeckBay[], rng: () => number = Math.random): DeckBay[] => {
-  const { groups, groupIndex, weights } = buildClientGraph(bays);
-  const families = assignFamilies(weights, rng);
+  const { groups, groupIndex, graph } = buildClientGraph(bays);
+  const families = assignFamilies(graph, rng);
 
   const colorFor = (item: PlacedItem): string => {
     if (!isLabeledItem(item)) return AUTO_COLOR_UNLABELED;
