@@ -103,15 +103,16 @@ const formatKey = (item: PlacedItem): string => {
 
 /**
  * Indici di sfumatura per `count` formati ordinati dal più piccolo al più grande.
- * Un formato solo prende la sfumatura intermedia chiara; due formati usano
- * chiaro / deciso per una distinzione netta; oltre il quarto le sfumature si
- * ripetono (4 disponibili).
+ * I formati di uno stesso cliente usano sfumature **adiacenti** (un solo passo
+ * di tonalità fra l'una e l'altra): la differenza resta leggera, così il
+ * cliente si legge come un unico blocco di colore e il formato come una
+ * variazione sottile. Un formato solo prende la sfumatura 200; due formati
+ * 200 / 300; tre 200 / 300 / 400; oltre il quarto le sfumature si ripetono.
  */
 const shadeIndexes = (count: number): number[] => {
   if (count <= 1) return [1];
-  if (count === 2) return [1, 3];
-  if (count === 3) return [1, 2, 3];
-  return Array.from({ length: count }, (_, i) => Math.round((i * 3) / (count - 1)));
+  if (count <= 3) return Array.from({ length: count }, (_, i) => i + 1);
+  return Array.from({ length: count }, (_, i) => Math.min(i, 3));
 };
 
 /* --- Tonalità percettiva (OKLCH) ------------------------------------------ */

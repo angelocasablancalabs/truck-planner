@@ -441,14 +441,16 @@ const validateVariant = (label, scene) => {
       for (let i = 1; i < sorted.length; i++) {
         const lighter = luminance(sorted[i - 1][1].fill) > luminance(sorted[i][1].fill);
         const distinct = sorted[i - 1][1].fill !== sorted[i][1].fill;
-        if (!lighter || !distinct) orderOk = false;
+        // Differenza leggera: sfumature adiacenti (un solo passo di tonalità).
+        const step = SHADE_OF.get(sorted[i][1].fill).shade - SHADE_OF.get(sorted[i - 1][1].fill).shade;
+        if (!lighter || !distinct || step !== 1) orderOk = false;
       }
       orderDetail.push(`${key}: ${sorted.map(([fk, v]) => `${fk} ${v.fill}`).join(' < ')}`);
     }
   }
   check(`${label}: stesso cliente → stessa famiglia (anche fra mezzi diversi)`, sameFamily);
   check(`${label}: stesso cliente + formato → stessa tinta`, sameShadePerFormat);
-  check(`${label}: formati diversi → sfumature diverse, il più piccolo più chiaro`,
+  check(`${label}: formati diversi → sfumature adiacenti (un passo), il più piccolo più chiaro`,
     orderOk && orderDetail.length === 3, orderDetail.join(' · '));
 
   const crossBay = labeled.filter((e) => clientKey(e.item.name) === 'CLIENTE B');
