@@ -24,34 +24,43 @@ import { CUSTOM_PALLET, PALLET_CATALOG } from '../constants';
  *       grigio riservato `AUTO_COLOR_UNLABELED`, escluso dalla palette.
  * -------------------------------------------------------------------------- */
 
-/** Famiglia cromatica della palette automatica: 4 sfumature dalla più chiara. */
+/** Famiglia cromatica della palette automatica: 3 sfumature dalla più chiara. */
 export interface AutoColorFamily {
   id: string;
-  /** Sfumature pastello, dalla più chiara (indice 0) alla più decisa (indice 3). */
-  shades: readonly [string, string, string, string];
+  /** Sfumature pastello, dalla più chiara (indice 0) alla più decisa (indice 2). */
+  shades: readonly [string, string, string];
 }
 
 /**
  * Palette dedicata alla colorazione automatica (indipendente dalla matrice
  * manuale 7 × 3 di `COLOR_FAMILIES`): 13 famiglie distribuite sul cerchio
- * cromatico, sfumature Tailwind 100 → 400. Il grigio è volutamente escluso:
- * resta il colore dei colli senza etichetta. Ogni tinta garantisce un contrasto
- * ≥ 4,5 : 1 con il testo delle etichette (`slate-800`).
+ * cromatico. Il grigio è volutamente escluso: resta il colore dei colli senza
+ * etichetta. Ogni tinta garantisce un contrasto ≥ 4,5 : 1 con il testo delle
+ * etichette (`slate-800`).
+ *
+ * **Passo di sfumatura calibrato.** La base (indice 0) è la Tailwind 200; le
+ * due sfumature successive sono ricavate lungo la rampa Tailwind 200 → 300 →
+ * 400 in OKLab, fermandosi a ogni passo quando la luminosità cala di
+ * ΔL ≈ 0,042 oppure la distanza percettiva raggiunge ΔE ≈ 0,07. Il riferimento
+ * è il lime (200 → 300), giudicato "gradevole" sul carico reale: le tonalità
+ * Tailwind non hanno passi uniformi (nel rosso 200 → 300 il calo di luminosità
+ * è quasi doppio), quindi senza calibrazione alcuni clienti risultavano con
+ * formati "troppo netti" e altri no.
  */
 export const AUTO_COLOR_FAMILIES: readonly AutoColorFamily[] = [
-  { id: 'red', shades: ['#FEE2E2', '#FECACA', '#FCA5A5', '#F87171'] },
-  { id: 'orange', shades: ['#FFEDD5', '#FED7AA', '#FDBA74', '#FB923C'] },
-  { id: 'yellow', shades: ['#FEF9C3', '#FEF08A', '#FDE047', '#FACC15'] },
-  { id: 'lime', shades: ['#ECFCCB', '#D9F99D', '#BEF264', '#A3E635'] },
-  { id: 'green', shades: ['#DCFCE7', '#BBF7D0', '#86EFAC', '#4ADE80'] },
-  { id: 'teal', shades: ['#CCFBF1', '#99F6E4', '#5EEAD4', '#2DD4BF'] },
-  { id: 'cyan', shades: ['#CFFAFE', '#A5F3FC', '#67E8F9', '#22D3EE'] },
-  { id: 'sky', shades: ['#E0F2FE', '#BAE6FD', '#7DD3FC', '#38BDF8'] },
-  { id: 'blue', shades: ['#DBEAFE', '#BFDBFE', '#93C5FD', '#60A5FA'] },
-  { id: 'violet', shades: ['#EDE9FE', '#DDD6FE', '#C4B5FD', '#A78BFA'] },
-  { id: 'purple', shades: ['#F3E8FF', '#E9D5FF', '#D8B4FE', '#C084FC'] },
-  { id: 'fuchsia', shades: ['#FAE8FF', '#F5D0FE', '#F0ABFC', '#E879F9'] },
-  { id: 'pink', shades: ['#FCE7F3', '#FBCFE8', '#F9A8D4', '#F472B6'] },
+  { id: 'red', shades: ['#FECACA', '#FDB6B6', '#FCA1A1'] },
+  { id: 'orange', shades: ['#FED7AA', '#FEC488', '#FDB068'] },
+  { id: 'yellow', shades: ['#FEF08A', '#FDDF45', '#FACC16'] },
+  { id: 'lime', shades: ['#D9F99D', '#BEF264', '#A6E83C'] },
+  { id: 'green', shades: ['#BBF7D0', '#93F1B4', '#6FE899'] },
+  { id: 'teal', shades: ['#99F6E4', '#6EEDD8', '#4DE1CB'] },
+  { id: 'cyan', shades: ['#A5F3FC', '#74EAFA', '#4DDEF4'] },
+  { id: 'sky', shades: ['#BAE6FD', '#99DBFD', '#75D0FC'] },
+  { id: 'blue', shades: ['#BFDBFE', '#A6CEFE', '#8DC1FD'] },
+  { id: 'violet', shades: ['#DDD6FE', '#D0C5FE', '#C4B5FD'] },
+  { id: 'purple', shades: ['#E9D5FF', '#E0C3FF', '#D6B0FE'] },
+  { id: 'fuchsia', shades: ['#F5D0FE', '#F2BAFD', '#EFA3FC'] },
+  { id: 'pink', shades: ['#FBCFE8', '#FABADD', '#F9A4D2'] },
 ];
 
 /** Grigio riservato ai colli senza etichetta (slate-200): mai usato dalla palette. */
@@ -104,16 +113,13 @@ const formatKey = (item: PlacedItem): string => {
 /**
  * Indici di sfumatura per `count` formati ordinati dal più piccolo al più grande.
  * I formati di uno stesso cliente usano sfumature **adiacenti** (un solo passo
- * di tonalità fra l'una e l'altra): la differenza resta leggera, così il
+ * calibrato fra l'una e l'altra): la differenza resta leggera, così il
  * cliente si legge come un unico blocco di colore e il formato come una
- * variazione sottile. Un formato solo prende la sfumatura 200; due formati
- * 200 / 300; tre 200 / 300 / 400; oltre il quarto le sfumature si ripetono.
+ * variazione sottile. Un formato solo prende la base; due formati base / passo
+ * 1; tre base / passo 1 / passo 2; oltre il terzo la più decisa si ripete.
  */
-const shadeIndexes = (count: number): number[] => {
-  if (count <= 1) return [1];
-  if (count <= 3) return Array.from({ length: count }, (_, i) => i + 1);
-  return Array.from({ length: count }, (_, i) => Math.min(i, 3));
-};
+const shadeIndexes = (count: number): number[] =>
+  Array.from({ length: Math.max(count, 1) }, (_, i) => Math.min(i, 2));
 
 /* --- Tonalità percettiva (OKLCH) ------------------------------------------ */
 
@@ -137,7 +143,7 @@ export const oklchHue = (hex: string): number => {
   return hue < 0 ? hue + 360 : hue;
 };
 
-/** Tonalità di riferimento di ogni famiglia (sfumatura 300, la più satura "media"). */
+/** Tonalità di riferimento di ogni famiglia (la sfumatura più decisa, la più satura). */
 const FAMILY_HUES = AUTO_COLOR_FAMILIES.map((family) => oklchHue(family.shades[2]));
 
 /** Distanza angolare (0–180°) fra due famiglie sul cerchio cromatico. */

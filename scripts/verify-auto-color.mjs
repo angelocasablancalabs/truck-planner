@@ -32,20 +32,22 @@ const WATCHDOG_MS = 45000;
 
 /** Oracolo indipendente: copia della palette di `src/utils/autoColor.ts`. */
 const FAMILIES = {
-  red: ['#FEE2E2', '#FECACA', '#FCA5A5', '#F87171'],
-  orange: ['#FFEDD5', '#FED7AA', '#FDBA74', '#FB923C'],
-  yellow: ['#FEF9C3', '#FEF08A', '#FDE047', '#FACC15'],
-  lime: ['#ECFCCB', '#D9F99D', '#BEF264', '#A3E635'],
-  green: ['#DCFCE7', '#BBF7D0', '#86EFAC', '#4ADE80'],
-  teal: ['#CCFBF1', '#99F6E4', '#5EEAD4', '#2DD4BF'],
-  cyan: ['#CFFAFE', '#A5F3FC', '#67E8F9', '#22D3EE'],
-  sky: ['#E0F2FE', '#BAE6FD', '#7DD3FC', '#38BDF8'],
-  blue: ['#DBEAFE', '#BFDBFE', '#93C5FD', '#60A5FA'],
-  violet: ['#EDE9FE', '#DDD6FE', '#C4B5FD', '#A78BFA'],
-  purple: ['#F3E8FF', '#E9D5FF', '#D8B4FE', '#C084FC'],
-  fuchsia: ['#FAE8FF', '#F5D0FE', '#F0ABFC', '#E879F9'],
-  pink: ['#FCE7F3', '#FBCFE8', '#F9A8D4', '#F472B6'],
+  red: ['#FECACA', '#FDB6B6', '#FCA1A1'],
+  orange: ['#FED7AA', '#FEC488', '#FDB068'],
+  yellow: ['#FEF08A', '#FDDF45', '#FACC16'],
+  lime: ['#D9F99D', '#BEF264', '#A6E83C'],
+  green: ['#BBF7D0', '#93F1B4', '#6FE899'],
+  teal: ['#99F6E4', '#6EEDD8', '#4DE1CB'],
+  cyan: ['#A5F3FC', '#74EAFA', '#4DDEF4'],
+  sky: ['#BAE6FD', '#99DBFD', '#75D0FC'],
+  blue: ['#BFDBFE', '#A6CEFE', '#8DC1FD'],
+  violet: ['#DDD6FE', '#D0C5FE', '#C4B5FD'],
+  purple: ['#E9D5FF', '#E0C3FF', '#D6B0FE'],
+  fuchsia: ['#F5D0FE', '#F2BAFD', '#EFA3FC'],
+  pink: ['#FBCFE8', '#FABADD', '#F9A4D2'],
 };
+/** Passo di sfumatura calibrato: calo di luminosità OKLab per passo (≈ 0,042). */
+const SHADE_STEP_DL = { min: 0.035, max: 0.05 };
 const UNLABELED = '#E2E8F0';
 const LABEL_TEXT = '#1E293B'; // fill-slate-800 delle etichette
 const ADJACENCY_TOLERANCE_CM = 5;
@@ -200,6 +202,14 @@ const oklchHue = (hex) => {
   const B = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
   const h = (Math.atan2(B, A) * 180) / Math.PI;
   return h < 0 ? h + 360 : h;
+};
+/** Luminosità percettiva OKLab (L, 0–1). */
+const oklabL = (hex) => {
+  const [r, g, b] = rgbOf(hex);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
 };
 const familyHueDistance = (fa, fb) => {
   const d = Math.abs(oklchHue(FAMILIES[fa][2]) - oklchHue(FAMILIES[fb][2]));
@@ -498,8 +508,12 @@ const main = async () => {
   // Controllo statico della palette (indipendente dal browser).
   const allShades = Object.values(FAMILIES).flat();
   const worst = Math.min(...allShades.map((hex) => contrast(hex, LABEL_TEXT)));
-  check('palette: 13 famiglie × 4 sfumature, contrasto testo ≥ 4,5 : 1', allShades.length === 52 && worst >= 4.5,
+  check('palette: 13 famiglie × 3 sfumature, contrasto testo ≥ 4,5 : 1', allShades.length === 39 && worst >= 4.5,
     `minimo ${worst.toFixed(2)} : 1`);
+  const steps = Object.values(FAMILIES).flatMap((s) => [oklabL(s[0]) - oklabL(s[1]), oklabL(s[1]) - oklabL(s[2])]);
+  check('palette: passo di sfumatura uniforme fra tutte le famiglie (ΔL OKLab ≈ 0,042)',
+    steps.every((d) => d >= SHADE_STEP_DL.min && d <= SHADE_STEP_DL.max),
+    `ΔL da ${Math.min(...steps).toFixed(3)} a ${Math.max(...steps).toFixed(3)}`);
   check('palette: grigio riservato escluso dalla palette', !SHADE_OF.has(UNLABELED));
 
   const profileDir = mkdtempSync(join(tmpdir(), 'autocolor-profile-'));
